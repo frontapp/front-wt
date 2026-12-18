@@ -2,7 +2,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const os = require('os');
-const { parseStatus, age, tilde, cell, paint, columns, visibleLen, rowsAbove } = require('../src/wt.js');
+const { parseStatus, age, tilde, cell, paint, columns, visibleLen, rowsAbove, prSegs } = require('../src/wt.js');
 
 test('parseStatus: modified and untracked counts from porcelain output', () => {
   assert.deepEqual(parseStatus(''), { changed: 0, untracked: 0 });
@@ -59,4 +59,15 @@ test('rowsAbove: the lines above the cursor, rewrapped to the new width', () => 
   assert.equal(rowsAbove([79], 5, 40), 2); // the header now takes two rows
   assert.equal(rowsAbove([0], 5, 40), 1); // an empty line still takes one
   assert.equal(rowsAbove([79], 45, 40), 3); // the cursor's own line wrapped before it
+});
+
+test('prSegs: names the author of someone else\'s PR, in yellow once it\'s merged or closed', () => {
+  const text = (segs) => segs.map(([t]) => t).join('');
+  assert.deepEqual(prSegs(undefined), []);
+  assert.equal(text(prSegs(null)), '·');
+  assert.equal(text(prSegs({ number: 12, state: 'open', by: null })), '#12 open');
+  assert.equal(text(prSegs({ number: 12, state: 'open', by: 'alice' })), '#12 open · alice');
+  assert.equal(prSegs({ number: 12, state: 'open', by: 'alice' }).at(-1)[1], '2');
+  assert.equal(prSegs({ number: 12, state: 'merged', by: 'alice' }).at(-1)[1], '33');
+  assert.equal(text(prSegs({ number: 12, state: 'closed', by: 'a-very-long-github-login' })), '#12 closed · a-very-long-gi…');
 });

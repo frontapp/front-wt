@@ -59,7 +59,7 @@ The actions menu (↑ ↓ and ⏎, or press the action's key; esc goes back). It
 | e | Open in `$EDITOR` (named in the menu, e.g. "Open in VS Code") |
 | d | Delete worktree… |
 
-**Delete** removes the worktree and deletes its local branch, after a confirmation menu (`y` Delete, `n` Cancel; it opens on Cancel, esc goes back) that says what you'd lose: uncommitted changes, commits that aren't pushed anywhere, and whether the branch is merged. Squash-merged branches count as merged when their PR is merged and its head is the branch tip. It runs in the background (big worktrees take a few seconds): the selection moves on to the next worktree while the row says `deleting…`, and `wt` can't be quit until it's done. If you were in that worktree, the picker stays open and takes you to the main one when you leave it. It's not offered for the main worktree, and is blocked while a coding agent is running in the worktree.
+**Delete** removes the worktree and deletes its local branch, after a confirmation menu (`y` Delete, `n` Cancel; it opens on Cancel, esc goes back) that says what you'd lose: uncommitted changes, commits that aren't pushed anywhere, and whether the branch is merged. Squash-merged branches count as merged when their PR is merged and its head is the branch tip. It runs in the background (big worktrees take a few seconds): the selection moves on to the next worktree while the row says `deleting…`. Leaving `wt` meanwhile waits for the deletion to finish: esc cancels, a second ⌃c leaves right away. If you were in that worktree, the picker stays open and takes you to the main one when you leave it. It's not offered for the main worktree, and is blocked while a coding agent is running in the worktree.
 
 **For scripts.** `wt --select [--hint <text>]` is the picker without the actions menu: ⏎ prints the worktree's path and exits 0, esc exits 1. `--hint` replaces `select` in the header's `⏎ select`.
 
@@ -69,7 +69,7 @@ dir=$(WT_SHELL=1 wt --select --hint 'link front-dev') || exit 1
 
 The filter supports readline editing: ⌃a ⌃e, ⌃b ⌃f, ⌥b ⌥f, ⌃w, ⌥d, ⌃k, ⌃u, ⌃y, ⌃t, ⌃d.
 
-Columns: `●` is the worktree you're in, CHANGES is `~modified +untracked`, the column named after the base branch (MAIN, MASTER…) is commits ahead ↑ / behind ↓ origin's default branch (`✓` instead of ↑ once the branch's PR is merged, since squash-merged commits never show up in the base branch's history), PR is the branch's latest pull request (open, draft, merged or closed; `·` for none), and the last column names the coding agent at work in the worktree.
+Columns: `●` is the worktree you're in, CHANGES is `~modified +untracked`, the column named after the base branch (MAIN, MASTER…) is commits ahead ↑ / behind ↓ origin's default branch (`✓` instead of ↑ once the branch's PR is merged, since squash-merged commits never show up in the base branch's history), PR is the branch's latest pull request (open, draft, merged or closed; `·` for none), followed by its author's login when someone else opened it, in yellow once it's merged or closed: a teammate's branch you checked out to review, and can probably delete, and the last column names the coding agent at work in the worktree.
 
 PRs come from one GitHub API call per launch (about a second), made after the picker opens. They're cached in `~/.cache/wt/prs.json`, so the column shows the last known state right away and refreshes in place.
 

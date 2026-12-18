@@ -302,14 +302,15 @@ function cachedPRs(items, root) {
 }
 
 // The latest PR of every branch, in one GitHub API call (~1s) made after the first render.
-// `it.pr` is { number, state: open|draft|merged|closed, url, head }, null when there's no PR, undefined if unknown.
+// `it.pr` is { number, state: open|draft|merged|closed, url, head, by }, null when there's no PR, undefined if unknown.
+// `by` is the author's login when it isn't the gh user: a teammate's PR, checked out to review it.
 function loadPRs(items, root, base, onUpdate) {
   const baseBranch = base?.replace(/^origin\//, '');
   const branches = [...new Set(items.map((it) => it.branch).filter((b) => b && b !== baseBranch))];
   if (!branches.length || !onPath('gh')) return null;
-  const query = `query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { ${branches.map((b, i) =>
+  const query = `query($owner: String!, $repo: String!) { viewer { login } repository(owner: $owner, name: $repo) { ${branches.map((b, i) =>
     `b${i}: pullRequests(headRefName: ${JSON.stringify(b)}, first: 1, orderBy: {field: CREATED_AT, direction: DESC}) ` +
-    '{ nodes { number state isDraft url headRefOid } }').join(' ')} } }`;
+    '{ nodes { number state isDraft url headRefOid author { login } } }').join(' ')} } }`;
   // gh fills in {owner} and {repo} from the repo's remote
   const child = cp.spawn('gh', ['api', 'graphql', '-F', 'owner={owner}', '-F', 'repo={repo}', '-f', `query=${query}`], {
     cwd: root, stdio: ['ignore', 'pipe', 'ignore'],
@@ -318,8 +319,10 @@ function loadPRs(items, root, base, onUpdate) {
   child.stdout.setEncoding('utf8').on('data', (d) => (buf += d));
   child.on('error', () => onUpdate(false));
   child.on('close', (code) => {
-    let repo;
-    try { repo = code === 0 && JSON.parse(buf).data.repository; } catch {}
+    let data;
+    try { data = code === 0 && JSON.parse(buf).data; } catch {}
+    const repo = data?.repository;
+    const me = data?.viewer?.login;
     if (!repo) return onUpdate(false);
     const prs = {};
     branches.forEach((b, i) => {
@@ -327,6 +330,7 @@ function loadPRs(items, root, base, onUpdate) {
       prs[b] = n ? {
         number: n.number, url: n.url, head: n.headRefOid,
         state: n.isDraft && n.state === 'OPEN' ? 'draft' : n.state.toLowerCase(),
+        by: me && n.author && n.author.login !== me ? n.author.login : null,
       } : null;
     });
     for (const it of items) if (it.branch in prs) it.pr = prs[it.branch];
@@ -378,11 +382,11 @@ function deletionRisks(it, root, base, prPending) {
   const sinceMerge = pr?.state === 'merged'
     ? (pr.head === it.sha ? 0 : count(['rev-list', '--count', `${pr.head}..${tip}`]))
     : null;
-  if (sinceMerge === 0) risks.push(['✓', `PR #${pr.number} is merged`, S.green]);
-  else if (sinceMerge) risks.push(['!', `${plural(sinceMerge, 'commit')} added after PR #${pr.number} was merged`, S.yellow]);
+  if (sinceMerge === 0) risks.push(['✓', `${prName(pr)} is merged`, S.green]);
+  else if (sinceMerge) risks.push(['!', `${plural(sinceMerge, 'commit')} added after ${prName(pr)} was merged`, S.yellow]);
   else if (prPending && it.branch && pr === undefined) risks.push(['…', 'checking for a merged PR', S.dim]);
   else if (it.ahead) {
-    const open = pr && pr.state !== 'merged' ? ` (PR #${pr.number} is ${pr.state})` : '';
+    const open = pr && pr.state !== 'merged' ? ` (${prName(pr)} is ${pr.state})` : '';
     risks.push(['!', `${plural(it.ahead, 'commit')} not merged into ${into}${open}`, S.yellow]);
   } else if (it.ahead === 0) risks.push(['✓', `merged into ${into}`, S.green]);
 
@@ -499,8 +503,18 @@ const PR_STYLES = { open: S.green, draft: S.dim, merged: S.magenta, closed: S.re
 function prSegs(pr) {
   if (pr === undefined) return [];
   if (pr === null) return [['·', S.dim]];
-  return [[`#${pr.number} ${pr.state}`, PR_STYLES[pr.state]]];
+  return [[`#${pr.number} ${pr.state}`, PR_STYLES[pr.state]], ...bySegs(pr)];
 }
+
+// Who opened someone else's PR. Once it's merged or closed, in yellow: a review checkout left behind, to delete.
+function bySegs(pr) {
+  if (!pr?.by) return [];
+  const login = pr.by.length > 15 ? pr.by.slice(0, 14) + '…' : pr.by;
+  return [[' · ', S.dim], [login, pr.state === 'merged' || pr.state === 'closed' ? S.yellow : S.dim]];
+}
+
+// "PR #12", or "alice's PR #12" when it's someone else's.
+const prName = (pr) => `${pr.by ? `${pr.by}'s ` : ''}PR #${pr.number}`;
 
 const segsLen = (segs) => segs.reduce((n, [t]) => n + t.length, 0);
 
@@ -612,6 +626,7 @@ function pick(items, root, base, initialQuery, startNotice = null, select = null
   // confirming a delete, a menu within the menu
   let prPending = false; // the PR request is in flight
   let cwdGone = false; // the worktree the shell is in was deleted: leaving goes to the main one
+  let leaving = null; // { it, after }: a finish() waiting for a deletion to end. The picker is frozen meanwhile.
   let showPR = items.some((it) => it.pr !== undefined);
 
   function setQuery(q) {
@@ -740,11 +755,11 @@ function pick(items, root, base, initialQuery, startNotice = null, select = null
         [' ', ''], [a.key, a.disabled ? S.dim : a.style ?? S.cyan], ['  ', ''], [a.label, a.disabled ? S.dim : a.style ?? ''],
         [' '.repeat(labelW - a.label.length + 1), ''],
       ];
-      const note = a.disabled ? [a.disabled, S.dim] : a.note;
+      const note = a.disabled ? [[a.disabled, S.dim]] : a.note;
       const selected = [S.selected, a.style].filter(Boolean).join(';');
       return paint([
         ['   ', ''], ...(i === cursor ? item.map(([t]) => [t, selected]) : item),
-        ...(note ? [['  ', ''], note] : []),
+        ...(note ? [['  ', ''], ...note] : []),
       ], width);
     });
   }
@@ -754,13 +769,16 @@ function pick(items, root, base, initialQuery, startNotice = null, select = null
     const width = size()[0] - 1;
     const w = columns(items, width, showPR);
     const hint = menu ? '↑↓ ⏎ run · esc back' : select ? `⏎ ${select.hint} · esc quit` : '⏎ actions';
+    const deleting = leaving && items.find((x) => x.deleting);
+    const right = deleting ? [[`Exiting once ${deleting.name} is deleted `, S.yellow], ['[esc to cancel] ', S.dim]]
+      : notice ? [[`${notice[0]} `, notice[1]]] : [[`${hint} `, S.dim]];
 
     const lines = [];
     lines.push(spread(
       [[` ${repo}`, S.bold], [` · ${plural(items.length, 'worktree')}`, S.dim]],
-      notice ? [[`${notice[0]} `, notice[1]]] : [[`${hint} `, S.dim]], width));
+      right, width));
     lines.push(spread(
-      [[' ❯ ', `${S.bold};${S.cyan}`], [query, menu ? S.dim : '']],
+      [[' ❯ ', `${S.bold};${S.cyan}`], [query, menu || leaving ? S.dim : '']],
       [[`${results.length}/${items.length} `, S.dim]], width));
     lines.push('');
     lines.push(paint([
@@ -778,7 +796,7 @@ function pick(items, root, base, initialQuery, startNotice = null, select = null
     // Overwrite each line in place (clearing only its tail) rather than blanking the area first: no flicker.
     // The menu can be taller than the list: clear what's left below when it closes.
     let s = '\x1b[?25l' + (row > 0 ? `\x1b[${row}A` : '') + '\r' + lines.map((l) => l + '\x1b[K').join('\r\n') + '\x1b[J';
-    s += `\x1b[${lines.length - 1 - PROMPT_ROW}A\r\x1b[${3 + caret}C` + (menu ? '' : '\x1b[?25h');
+    s += `\x1b[${lines.length - 1 - PROMPT_ROW}A\r\x1b[${3 + caret}C` + (menu || leaving ? '' : '\x1b[?25h');
     row = PROMPT_ROW;
     drawn = lines.map(visibleLen);
     out.write(s);
@@ -812,12 +830,17 @@ function pick(items, root, base, initialQuery, startNotice = null, select = null
   if (startNotice) notify(...startNotice);
 
   // Close the picker; prints `it`'s path for the shell to cd into. `after` runs once the screen is clean.
-  // Not while a deletion runs: its outcome would go unreported, and the shell could be left in a deleted directory.
-  function finish(it, after) {
-    const deleting = items.find((x) => x.deleting);
-    if (deleting) return notify(`still deleting ${deleting.name}…`, S.red);
-    // The worktree you were in is gone: go to the main one instead.
-    if (!it && cwdGone) it = items[0];
+  // While a deletion runs, it waits for it to end (remove() calls it again): leaving now would leave its outcome
+  // unreported, and the shell maybe in a deleted directory. `force` (a second ⌃c) doesn't wait.
+  function finish(it, after, force = false) {
+    const deleting = items.filter((x) => x.deleting);
+    if (deleting.length && !force) {
+      leaving = { it, after };
+      return;
+    }
+    leaving = null;
+    // The worktree you were in is gone, or going: go to the main one instead.
+    if (!it && (cwdGone || deleting.some((x) => x.current))) it = items[0];
     done = true;
     for (const c of children) c.kill();
     input.setRawMode(false);
@@ -851,14 +874,14 @@ function pick(items, root, base, initialQuery, startNotice = null, select = null
       {
         key: '⏎',
         label: 'Go to worktree',
-        note: it.current ? ['you are here', S.green] : null,
+        note: it.current ? [['you are here', S.green]] : null,
         run: () => finish(it),
       },
       {
         key: 'g',
         label: !it.branch ? 'Open commit on GitHub' : pr ? `Open PR #${pr.number} on GitHub`
           : pr === null ? 'Open branch on GitHub' : 'Open PR on GitHub',
-        note: pr ? [pr.state, PR_STYLES[pr.state]] : pr === null && it.branch && !isBase ? ['no PR', S.dim] : null,
+        note: pr ? [[pr.state, PR_STYLES[pr.state]], ...bySegs(pr)] : pr === null && it.branch && !isBase ? [['no PR', S.dim]] : null,
         run: () => openGithub(it, pr),
       },
       {
@@ -947,7 +970,7 @@ function pick(items, root, base, initialQuery, startNotice = null, select = null
   }
 
   // Delete the worktree and its branch in the background (a big worktree takes seconds): the row says so
-  // meanwhile and the picker stays usable, though it can't be quit until the deletion is done.
+  // meanwhile and the picker stays usable. Leaving waits for the deletion to end (see finish).
   function remove(it) {
     it.deleting = true;
     // Move on to the next worktree (else the previous one), so the row being deleted shows it isn't selected anymore.
@@ -968,6 +991,7 @@ function pick(items, root, base, initialQuery, startNotice = null, select = null
       if (done) return;
       if (code !== 0 && fs.existsSync(it.path)) {
         it.deleting = false;
+        leaving = null; // stay, to show why
         return notify(`couldn't delete ${it.name}: ${err.trim().split('\n').pop() || 'git failed'}`, S.red);
       }
       items.splice(items.indexOf(it), 1);
@@ -978,7 +1002,10 @@ function pick(items, root, base, initialQuery, startNotice = null, select = null
         try { process.chdir(root); } catch {}
       }
       const gone = it.current ? ` (you were in it: leaving goes to ${items[0].label})` : '';
-      if (code !== 0) notify(`deleted ${it.name}, but not its branch: ${err.trim().split('\n').pop()}`, S.yellow);
+      if (code !== 0) {
+        leaving = null; // stay, to show why
+        notify(`deleted ${it.name}, but not its branch: ${err.trim().split('\n').pop()}`, S.yellow);
+      } else if (leaving && !items.some((x) => x.deleting)) finish(leaving.it, leaving.after);
       else notify(`deleted ${it.name}${gone}`, S.green);
     });
   }
@@ -1055,6 +1082,11 @@ function pick(items, root, base, initialQuery, startNotice = null, select = null
   input.on('data', (data) => {
     for (const key of keys(data)) {
       if (done) return;
+      if (leaving) { // waiting for a deletion to end before leaving: esc cancels, ⌃c leaves now
+        if (key === '\x03') return finish(null, null, true);
+        if (key === '\x1b') leaving = null;
+        continue;
+      }
       if (key === '\x03') return finish(null); // ctrl-c quits from anywhere
       if (menu) menuKey(key);
       else listKey(key);
@@ -1471,6 +1503,7 @@ else {
   // For the tests: the pure parts.
   module.exports = {
     VERSION, fuzzy, match, filter, exactMatch, keysOf, parseStatus, age, tilde, keys, cell, paint, columns, visibleLen, rowsAbove,
+    prSegs,
     shellBlock, withBlock, rcFile, shellQuote, compareVersions, isNewer, releaseVersion,
     AGENTS, agentOf, codexWorktreeRoot, gitDirOf, worktreeHolding, parsePs, parseLsof, loadAgents,
   };
